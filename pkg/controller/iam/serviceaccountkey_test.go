@@ -24,6 +24,7 @@ import (
 	"net/http"
 	"net/http/httptest"
 	"net/url"
+	"os"
 	"testing"
 
 	v1 "github.com/crossplane/crossplane-runtime/apis/common/v1"
@@ -536,6 +537,10 @@ func TestServiceAccountKeyDelete(t *testing.T) {
 }
 
 func TestNewSaKeyRelativeResourceNamer(t *testing.T) {
+	namer := &serviceAccountKeyExternalClient{
+		providerProjectID: nameKeyTestProject,
+	}
+
 	testCases := map[string]struct {
 		saKey                *v1alpha1.ServiceAccountKey
 		expectedSAPath       string
@@ -547,6 +552,18 @@ func TestNewSaKeyRelativeResourceNamer(t *testing.T) {
 			saKey:                newServiceAccountKey(),
 			expectedSAPathErr:    fmt.Errorf(fmtErrInvalidServiceAccountRef, v1alpha1.ServiceAccountReferer{}),
 			expectedSAKeyPathErr: fmt.Errorf(fmtErrInvalidServiceAccountRef, v1alpha1.ServiceAccountReferer{}),
+		},
+		"MalformedServiceAccountReference": {
+			saKey:                newServiceAccountKey(setServiceAccount(":invalid-rrn:")),
+			expectedSAPathErr:    errors.Errorf(fmtErrMalformedServiceAccountRRN, ":invalid-rrn:"),
+			expectedSAKeyPathErr: errors.Errorf(fmtErrMalformedServiceAccountRRN, ":invalid-rrn:"),
+		},
+		"CrossProjectServiceAccountReference": {
+			saKey: newServiceAccountKey(setServiceAccount(
+				"projects/another-project/serviceAccounts/sa@another-project.iam.gserviceaccount.com")),
+			expectedSAPathErr: errors.Errorf(fmtErrServiceAccountProjectMismatch, "another-project", nameKeyTestProject),
+			expectedSAKeyPathErr: errors.Errorf(fmtErrServiceAccountProjectMismatch,
+				"another-project", nameKeyTestProject),
 		},
 		"ValidServiceAccountReference": {
 			saKey:                newServiceAccountKey(setServiceAccount(rrnTestServiceAccount)),
@@ -567,7 +584,7 @@ func TestNewSaKeyRelativeResourceNamer(t *testing.T) {
 
 	for name, tc := range testCases {
 		t.Run(name, func(t *testing.T) {
-			n, err := referencedServiceAccountPath(tc.saKey)
+			n, err := namer.referencedServiceAccountPath(tc.saKey)
 
 			if compareErrors(t, err, tc.expectedSAPathErr, "referencedServiceAccountPath.expectedSAPathErr") {
 				return
@@ -575,13 +592,95 @@ func TestNewSaKeyRelativeResourceNamer(t *testing.T) {
 
 			compareValues(t, n, tc.expectedSAPath, "referencedServiceAccountPath.expectedSAPath")
 			// check resourcePath
-			saKeyRRN, err := resourcePath(tc.saKey)
+			saKeyRRN, err := namer.resourcePath(tc.saKey)
 
 			if compareErrors(t, err, tc.expectedSAKeyPathErr, "resourcePath.expectedSAKeyPathErr") {
 				return
 			}
 
 			compareValues(t, saKeyRRN, tc.expectedSAKeyPath, "resourcePath.saKeyRRN")
+		})
+	}
+}
+
+func TestSaKeySecretNamespaceAllowlist(t *testing.T) {
+	orig, had := os.LookupEnv(envSaKeySecretNamespaces)
+
+	defer func() {
+		if had {
+			_ = os.Setenv(envSaKeySecretNamespaces, orig)
+		} else {
+			_ = os.Unsetenv(envSaKeySecretNamespaces)
+		}
+	}()
+
+	// unset env falls back to the default namespace
+	_ = os.Unsetenv(envSaKeySecretNamespaces)
+	compareValues(t, saKeySecretNamespaceAllowlist(),
+		map[string]struct{}{defaultSaKeySecretNamespace: {}}, "allowlist.unset")
+
+	// explicit namespaces are used verbatim, whitespace is trimmed
+	_ = os.Setenv(envSaKeySecretNamespaces, " team-a , team-b ,")
+	compareValues(t, saKeySecretNamespaceAllowlist(),
+		map[string]struct{}{"team-a": {}, "team-b": {}}, "allowlist.explicit")
+}
+
+func TestServiceAccountKeyCreatePolicyRejections(t *testing.T) {
+	// a handler that must never be reached: policy violations have to reject
+	// before any Google Cloud API call is made
+	neverCalled := http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		t.Errorf("Google Cloud API must not be called when the policy check rejects the request")
+		w.WriteHeader(http.StatusInternalServerError)
+	})
+
+	testCases := map[string]struct {
+		mg      resource.Managed
+		wantErr error
+	}{
+		"SecretNamespaceNotAllowed": {
+			mg: newServiceAccountKey(
+				setServiceAccount(rrnTestServiceAccount),
+				setWriteConnectionSecretToReference(&v1.SecretReference{
+					Name:      nameTestServiceAccountKey,
+					Namespace: "attacker-namespace",
+				})),
+			wantErr: errors.Errorf(fmtErrSecretNamespaceNotAllowed, "attacker-namespace",
+				[]string{defaultSaKeySecretNamespace}),
+		},
+	}
+
+	for name, tc := range testCases {
+		t.Run(name, func(t *testing.T) {
+			server := httptest.NewServer(neverCalled)
+
+			defer server.Close()
+
+			s, err := iamv1.NewService(context.Background(), option.WithEndpoint(server.URL),
+				option.WithoutAuthentication())
+
+			if err != nil {
+				t.Fatalf("iam.NewService failed while running test case %q: %s", name, err)
+			}
+
+			extClient := &serviceAccountKeyExternalClient{
+				serviceAccountKeyClient: iamv1.NewProjectsServiceAccountsKeysService(s),
+				providerProjectID:       nameKeyTestProject,
+				allowedSecretNamespaces: map[string]struct{}{
+					defaultSaKeySecretNamespace: {},
+				},
+			}
+
+			_, err = extClient.Create(context.Background(), tc.mg)
+
+			if err == nil {
+				t.Fatalf("Expected %q to be rejected but Create returned no error", name)
+			}
+
+			expected := tc.wantErr.Error()
+
+			if diff := cmp.Diff(expected, err.Error()); diff != "" {
+				t.Fatalf("Expected error differs from actual, -expected +got:\n%s", diff)
+			}
 		})
 	}
 }
@@ -617,6 +716,10 @@ func runCase(t *testing.T, name string, test testMethod, compareResult compareTe
 
 		extClient := &serviceAccountKeyExternalClient{
 			serviceAccountKeyClient: iamv1.NewProjectsServiceAccountsKeysService(s),
+			providerProjectID:       nameKeyTestProject,
+			allowedSecretNamespaces: map[string]struct{}{
+				defaultSaKeySecretNamespace: {},
+			},
 		}
 
 		// assert expected return values of the tested method
@@ -660,6 +763,12 @@ func setServiceAccount(saPath string) serviceAccountKeyModifier {
 func setAnnotations(annotations map[string]string) serviceAccountKeyModifier {
 	return func(saKey *v1alpha1.ServiceAccountKey) {
 		saKey.ObjectMeta.Annotations = annotations
+	}
+}
+
+func setWriteConnectionSecretToReference(ref *v1.SecretReference) serviceAccountKeyModifier {
+	return func(saKey *v1alpha1.ServiceAccountKey) {
+		saKey.Spec.WriteConnectionSecretToReference = ref
 	}
 }
 
