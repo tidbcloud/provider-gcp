@@ -93,6 +93,43 @@ const (
 // service accounts, i.e., projects/<project>/serviceAccounts/<account>.
 var saAccountRRNPattern = regexp.MustCompile(`^projects/([^/]+)/serviceAccounts/([^/]+)$`)
 
+// validateSecretDestination rejects connection secret destinations outside
+// the allowed namespaces. Resources without a configured destination are
+// accepted: nothing is ever published for them.
+func validateSecretDestination(mg resource.ConnectionSecretOwner, allowlist map[string]struct{}) error {
+	ref := mg.GetWriteConnectionSecretToReference()
+	if ref == nil {
+		return nil
+	}
+	if _, ok := allowlist[ref.Namespace]; !ok {
+		return errors.Errorf(fmtErrSecretNamespaceNotAllowed, ref.Namespace, sortedNamespaces(allowlist))
+	}
+	return nil
+}
+
+// connectionPublishGuard guards the reconciler's connection publish chain: it
+// validates the destination the runtime actually uses at publish time (the
+// runtime refreshes the managed resource between an earlier check and the
+// write, so a caller could otherwise swap the namespace in that window).
+// No secret — not even an empty observation one — may land outside the
+// allowed namespaces. Unpublishing stays unguarded so that cleanup of
+// existing resources keeps working.
+type connectionPublishGuard struct {
+	delegate  managed.ConnectionPublisher
+	allowlist map[string]struct{}
+}
+
+func (g *connectionPublishGuard) PublishConnection(ctx context.Context, so resource.ConnectionSecretOwner, c managed.ConnectionDetails) (bool, error) {
+	if err := validateSecretDestination(so, g.allowlist); err != nil {
+		return false, err
+	}
+	return g.delegate.PublishConnection(ctx, so, c)
+}
+
+func (g *connectionPublishGuard) UnpublishConnection(ctx context.Context, so resource.ConnectionSecretOwner, c managed.ConnectionDetails) error {
+	return g.delegate.UnpublishConnection(ctx, so, c)
+}
+
 // SetupServiceAccountKey adds a controller that reconciles ServiceAccountKeys.
 func SetupServiceAccountKey(mgr ctrl.Manager, l logging.Logger, rl workqueue.RateLimiter) error {
 	name := managed.ControllerName(v1alpha1.ServiceAccountKeyGroupKind)
@@ -109,6 +146,18 @@ func SetupServiceAccountKey(mgr ctrl.Manager, l logging.Logger, rl workqueue.Rat
 			managed.WithExternalConnecter(&serviceAccountKeyServiceConnector{
 				client:                  mgr.GetClient(),
 				allowedSecretNamespaces: saKeySecretNamespaceAllowlist(),
+			}),
+			// Guard the publish chain at the layer that performs the Secret
+			// write: the runtime publishes observation details before Create
+			// runs and validates the reference it actually uses at publish
+			// time, so no secret can land outside the allowlist even if the
+			// destination reference changes mid-reconcile.
+			managed.WithConnectionPublishers(&connectionPublishGuard{
+				delegate: managed.PublisherChain([]managed.ConnectionPublisher{
+					managed.NewAPISecretPublisher(mgr.GetClient(), mgr.GetScheme()),
+					&managed.DisabledSecretStoreManager{},
+				}),
+				allowlist: saKeySecretNamespaceAllowlist(),
 			}),
 			managed.WithLogger(l.WithValues("controller", name)),
 			managed.WithRecorder(event.NewAPIRecorder(mgr.GetEventRecorderFor(name)))))
@@ -182,6 +231,16 @@ func (s *serviceAccountKeyExternalClient) Observe(ctx context.Context,
 		return managed.ExternalObservation{}, errors.New(errNotServiceAccountKey)
 	}
 
+	// The reconciler publishes observation connection details before Create
+	// runs, so the destination namespace must be validated before any IAM
+	// call on non-deleting reconciles; a resource being deleted must keep
+	// observing (and deleting) regardless of its secret destination.
+	if cr.GetDeletionTimestamp() == nil {
+		if err := validateSecretDestination(cr, s.allowedSecretNamespaces); err != nil {
+			return managed.ExternalObservation{}, err
+		}
+	}
+
 	if meta.GetExternalName(cr) == "" {
 		return managed.ExternalObservation{
 			ResourceExists: false,
@@ -248,10 +307,11 @@ func (s *serviceAccountKeyExternalClient) Create(ctx context.Context,
 
 	// The connection secret of a ServiceAccountKey carries the private key of
 	// the minted key. Refuse to mint a key if the caller chose a destination
-	// outside of the allowed namespaces.
+	// outside the allowed namespaces. (The publish path is guarded separately;
+	// this pre-create check stops the mint itself.)
 	if ref := cr.GetWriteConnectionSecretToReference(); ref != nil {
-		if _, allowed := s.allowedSecretNamespaces[ref.Namespace]; !allowed {
-			return managed.ExternalCreation{}, errors.Errorf(fmtErrSecretNamespaceNotAllowed, ref.Namespace, sortedNamespaces(s.allowedSecretNamespaces))
+		if err := validateSecretDestination(cr, s.allowedSecretNamespaces); err != nil {
+			return managed.ExternalCreation{}, err
 		}
 	}
 
